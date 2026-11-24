@@ -126,6 +126,7 @@ gridpane wp example.com plugin list --status=active
 | 4 | WP-CLI command blocked by the allowlist |
 | 5 | Restore or purge cancelled, or `purge` run from a script without `--yes` |
 | 6 | `gridpane ssh`: SSH backend off, SSH failed, argument rejected, or the remote command exited non-zero |
+| 7 | `delete-site` refused by a safeguard; nothing was deleted |
 
 `restore` asks for confirmation when run in a terminal. With stdin redirected (a pipeline) it doesn't ask. `--yes` skips the prompt.
 
@@ -136,6 +137,28 @@ gridpane wp example.com plugin list --status=active
 - `--keep N`: all but the newest N in each storage (local, wasabi…), counting manual and automatic together. N must be at least 1, so a storage is never emptied. Add `--backup-type manual` to trim only manual backups.
 
 After purging it waits `--settle` seconds (default 60), refreshes the list and purges anything still there, up to `--attempts` rounds (default 3). Wasabi purges run in the background and some don't take the first time. Backups GridPane lists as "alternative" (left by a site's earlier servers) aren't in the list `purge` reads, and the purge endpoint can't remove them anyway.
+
+### Deleting a site
+
+> **`delete-site` removes a site from its server and can't be undone.** It is built to be awkward, and there is **no MCP tool** for it: an agent can't delete a site through the MCP server.
+
+```powershell
+gridpane backup example.com --tag pre-delete --wait
+gridpane purge example.com --keep 2
+$env:GRIDPANE_ALLOW_SITE_DELETE = '1'; gridpane delete-site example.com; Remove-Item Env:GRIDPANE_ALLOW_SITE_DELETE
+```
+
+Every one of these must hold, or it stops with exit code 7 and sends nothing:
+
+- `GRIDPANE_ALLOW_SITE_DELETE=1` is set. Set it for the one command, as above, not permanently.
+- The site is given by its **domain**. A numeric id is refused, so a mistyped id can't hit the wrong site.
+- The site has a backup tagged `pre-delete` (or the tag in `--backup-tag`). `--no-backup` skips this check.
+- You **type the domain again** at the prompt. From a script, pass it as `--confirm-domain example.com`; there is no `--yes`.
+- Just before deleting, the client re-reads the site, and its id, domain and server must all match.
+
+It then prints the site and server in a banner, along with what the delete leaves behind: the site's backups, DNS and email, and any `staging.`/`canary.` copies, which are separate sites. It waits 10 seconds, which is your chance to press Ctrl+C. Then it calls `DELETE site/` with both `site_id` and `server_id`, the form GridPane's docs recommend to avoid mistakes. The single-id `DELETE site/{id}` is never used. Finally it checks every 10 seconds until `GET site/{id}` is refused and the site has left its server's list, and exits 1 if that hasn't happened within 3 minutes.
+
+**Purge first.** GridPane keeps a deleted site's backups, but once the site is gone the API can't list, purge or restore them in place. Trim them with `purge` while the site still exists.
 
 A pipeline step in PowerShell 5.1:
 
@@ -245,6 +268,7 @@ These points are still unchecked:
 - Whether `set_nginx_caching(..., disable_first=True)` works in one go, or GridPane needs the `none` change to finish before it accepts the new mode.
 - Whether GridPane passes WP-CLI arguments through a shell (the allowlist assumes it might).
 - `gridpane purge` deleting for real. Its dry run has read a live list, and `PUT backups/purge` itself has been used by hand ("Backup pruned."; Wasabi purges sometimes needing a second call), but not through this command.
+- `gridpane delete-site` against a real site. Its safeguards are tested offline, and live only for refusing without `GRIDPANE_ALLOW_SITE_DELETE`; `DELETE site/` itself has been used by hand (answers `main_site_status: "deleting"`, gone in about 30 s).
 - Every PUT/POST endpoint above except `POST backups`, `POST backups/restore` and `PUT backups/purge`. They match the docs, but none has been called.
 - **SSH backend:** no GP-CLI command has been run on a real server. Syntax is from GridPane's GP-CLI quick reference. Not confirmed:
   - that `gp wp` passes arguments containing spaces through intact;
@@ -259,6 +283,7 @@ These points are still unchecked:
 | `GRIDPANE_API_TOKEN` | (required) | GridPane API personal access token |
 | `GRIDPANE_API_URL` | `https://my.gridpane.com/oauth/api/v1` | API base URL |
 | `GRIDPANE_CA_BUNDLE` | Windows store | PEM file of trusted certificates for API calls, instead of the OS store |
+| `GRIDPANE_ALLOW_SITE_DELETE` | unset | `1` allows `gridpane delete-site` (CLI only). Set it for one command, not permanently |
 | `GRIDPANE_WP_CLI_ALLOW_WRITE` | unset | `1` lets the MCP `run_wp_cli` and `gp_wp` tools run commands outside the allowlist when the call also sets `allow_write` |
 | `GRIDPANE_SSH_ENABLE` | unset | `1` turns on the GP-CLI SSH backend (CLI `gridpane ssh`, MCP `gp_*` tools) |
 | `GRIDPANE_SSH_KEY` | ssh default | Private key file for the servers |

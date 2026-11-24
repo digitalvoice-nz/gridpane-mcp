@@ -65,6 +65,13 @@ class WpCliNotAllowed(GridPaneError):
     """A WP-CLI command is outside the read-only allowlist."""
 
 
+class SiteDeleteRefused(GridPaneError):
+    """A site delete was stopped by one of its safeguards; nothing was sent."""
+
+
+SITE_DELETE_ENV = "GRIDPANE_ALLOW_SITE_DELETE"
+
+
 # ── Backup list parsing ──────────────────────────────────────
 
 
@@ -773,6 +780,61 @@ class GridPaneClient:
             "remaining": [r.to_dict() for r in pending],
             "rounds": rounds,
         }
+
+    # ── Site delete ───────────────────────────────────────────
+    # Deliberately awkward. Only the payload form of DELETE site/ is used
+    # (site_id and server_id must both match, per GridPane's docs); the
+    # "more dangerous" DELETE site/{id} is never called. There is no MCP tool.
+
+    def delete_site(self, site_id: int, server_id: int, confirm_domain: str) -> Any:
+        """Delete a site from its server. Irreversible.
+
+        Needs GRIDPANE_ALLOW_SITE_DELETE=1 in the environment, and
+        ``confirm_domain`` must be the site's domain (not its id). The site
+        is re-read first and its id, server and domain must all match.
+        GridPane keeps the site's backups, but once the site is gone the
+        API can no longer list, purge or restore them in place.
+        """
+        if os.getenv(SITE_DELETE_ENV) != "1":
+            raise SiteDeleteRefused(f"Deleting sites needs {SITE_DELETE_ENV}=1 in the environment.")
+        if _as_id(confirm_domain) is not None or not str(confirm_domain).strip():
+            raise SiteDeleteRefused("Confirm with the site's domain, not its id.")
+        data = self.get_site(int(site_id))
+        site = data.get("data", data) if isinstance(data, dict) else {}
+        url = normalize_domain(str(site.get("url", "")))
+        if _as_id(site.get("id")) != int(site_id) or not url:
+            raise SiteDeleteRefused(f"GridPane's record for site {site_id} doesn't look right; not deleting.")
+        if url != normalize_domain(str(confirm_domain)):
+            raise SiteDeleteRefused(f"Site {site_id} is {url!r}, not {confirm_domain!r}; not deleting.")
+        if _as_id(site.get("server_id")) != int(server_id):
+            raise SiteDeleteRefused(
+                f"Site {url} is on server {site.get('server_id')}, not {server_id}; not deleting."
+            )
+        return self._request("DELETE", "site/", json={"site_id": int(site_id), "server_id": int(server_id)})
+
+    def wait_until_deleted(
+        self, site_id: int, server_id: int, timeout: float = 180, interval: float = 10
+    ) -> bool:
+        """True once GET site/{id} is refused (HTTP 422/404) and the site
+        has left its server's list; False if that hasn't happened by
+        ``timeout``. GridPane usually takes about 30 s."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                self.get_site(int(site_id))
+                gone = False
+            except GridPaneError as e:
+                if e.status not in (404, 422):
+                    raise
+                data = self.get_server(int(server_id))
+                server = data.get("data", data) if isinstance(data, dict) else {}
+                gone = all(_as_id(s.get("id")) != int(site_id) for s in server.get("sites") or [])
+            if gone:
+                self._sites = None
+                return True
+            if time.monotonic() + interval > deadline:
+                return False
+            time.sleep(interval)
 
 
 def _purge_key(r: BackupRef) -> tuple:

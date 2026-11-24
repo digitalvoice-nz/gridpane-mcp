@@ -4,7 +4,8 @@ Prints JSON to stdout so pipeline scripts can parse it. Exit codes:
 0 ok, 1 API or input error, 2 bad arguments, 3 timed out waiting,
 4 WP-CLI command blocked by the allowlist, 5 restore or purge cancelled,
 6 `gridpane ssh`: SSH off or failed, argument rejected, or the remote
-command exited non-zero.
+command exited non-zero, 7 `delete-site` refused by a safeguard (nothing
+was sent).
 """
 
 from __future__ import annotations
@@ -12,7 +13,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
+import time
 from typing import Any
 
 from . import gridpane_ssh as gpssh
@@ -25,7 +28,10 @@ from .gridpane_client import (
     BackupTimeout,
     GridPaneClient,
     GridPaneError,
+    SITE_DELETE_ENV,
+    SiteDeleteRefused,
     WpCliNotAllowed,
+    normalize_domain,
     select_for_purge,
 )
 
@@ -219,6 +225,73 @@ def cmd_purge(gp: GridPaneClient, a) -> int:
         _err(f"{len(result['remaining'])} backups were still listed after {result['rounds']} rounds.")
         return 1
     return 0
+
+
+def cmd_delete_site(gp: GridPaneClient, a) -> int:
+    domain = str(a.site_ref).strip()
+    site = gp.find_site(domain)
+    if site.get("api_access") is False:
+        raise SiteDeleteRefused(f"{domain} is a staging/canary copy; GridPane's API can't delete it.")
+    url = str(site.get("url"))
+    site_id, server_id = int(site["id"]), int(site["server_id"])
+    srv = site.get("server") if isinstance(site.get("server"), dict) else {}
+    data = gp.get_server(server_id)
+    server = data.get("data", data) if isinstance(data, dict) else {}
+    label, ip = srv.get("label") or server.get("label"), srv.get("ip") or server.get("ip")
+
+    bar = "!" * 64
+    _err(bar)
+    _err(f"DELETE SITE  {url}  (site {site_id})")
+    _err(f"from server  {label}  {ip}  (server {server_id})")
+    _err(bar)
+
+    if a.no_backup:
+        _err("--no-backup: deleting WITHOUT checking for a backup.")
+    else:
+        found = gp.find_backups(site_id, a.backup_tag)
+        if not found:
+            raise SiteDeleteRefused(
+                f"No backup tagged {a.backup_tag!r} on {url}. Take one first:\n"
+                f"  gridpane backup {url} --tag {a.backup_tag} --wait"
+            )
+        _err(f"backup to keep: {found[-1].backup} ({found[-1].backup_source})")
+
+    copies = [
+        str(s.get("url")) for s in server.get("sites") or []
+        if str(s.get("url", "")).lower() in (f"staging.{url}".lower(), f"canary.{url}".lower())
+    ]
+    _err("Before you go on:")
+    _err("  - GridPane keeps this site's backups, but after the delete the API can't list, purge")
+    _err("    or restore them in place. Trim them first: gridpane purge " + url + " --keep 2")
+    _err("  - DNS and any email on the domain still point at this server.")
+    if copies:
+        _err(f"  - These copies are separate sites and are NOT deleted: {', '.join(copies)}")
+
+    typed = a.confirm_domain
+    if typed is None:
+        if not sys.stdin.isatty():
+            raise SiteDeleteRefused("From a script, pass --confirm-domain with the site's domain.")
+        try:
+            typed = input(f"Type the domain to delete ({url}): ")
+        except EOFError:
+            typed = ""
+    if normalize_domain(typed or "") != normalize_domain(url):
+        _err("domain didn't match; nothing deleted.")
+        return 5
+
+    _err(f"Deleting {url} in {DELETE_COUNTDOWN} s. Press Ctrl+C to stop.")
+    time.sleep(DELETE_COUNTDOWN)
+    response = gp.delete_site(site_id, server_id, typed)
+    _err("delete sent; checking that the site is gone...")
+    gone = gp.wait_until_deleted(site_id, server_id)
+    _out({"deleted": url, "site_id": site_id, "server_id": server_id, "response": response, "gone": gone})
+    if not gone:
+        _err("GridPane accepted the delete but the site is still listed; check the panel.")
+        return 1
+    return 0
+
+
+DELETE_COUNTDOWN = 10
 
 
 def cmd_wp(gp: GridPaneClient, a) -> int:
@@ -433,6 +506,15 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--attempts", type=int, default=3,
                     help="Rounds of purge + re-check for backups that survive (default 3).")
 
+    sp = site_cmd("delete-site", cmd_delete_site,
+                  f"DELETE A SITE from its server. Irreversible. Needs {SITE_DELETE_ENV}=1, "
+                  "the site's domain (not its id), a tagged backup, and the domain typed again.")
+    sp.add_argument("--backup-tag", default="pre-delete",
+                    help="A backup with this tag must exist on the site (default pre-delete).")
+    sp.add_argument("--no-backup", action="store_true", help="Skip the backup check. Don't.")
+    sp.add_argument("--confirm-domain", metavar="DOMAIN",
+                    help="The domain again, for scripts. In a terminal you're asked to type it.")
+
     sp = site_cmd("wp", cmd_wp, "Run one WP-CLI command, e.g.: gridpane wp 123 plugin list")
     sp.add_argument("command", nargs=argparse.REMAINDER, help="WP-CLI command without the leading 'wp'.")
     sp.add_argument("--allow-write", action="store_true",
@@ -455,6 +537,14 @@ def main(argv: list[str] | None = None) -> int:
                 return args.fn(args, api)
             finally:
                 api.close()
+        if args.cmd == "delete-site":
+            # Checked before any API call.
+            if os.getenv(SITE_DELETE_ENV) != "1":
+                raise SiteDeleteRefused(
+                    f"Deleting sites is off. Set {SITE_DELETE_ENV}=1 for this one command to allow it."
+                )
+            if str(args.site_id).strip().isdigit():
+                raise SiteDeleteRefused("Give the site's domain, not its id.")
         with GridPaneClient.from_env() as gp:
             # Every site command takes a domain or an id; turn it into the id.
             if getattr(args, "site_id", None) is not None:
@@ -472,6 +562,9 @@ def main(argv: list[str] | None = None) -> int:
     except WpCliNotAllowed as e:
         _err(str(e))
         return 4
+    except SiteDeleteRefused as e:
+        _err(f"site delete refused: {e}")
+        return 7
     except GridPaneError as e:
         _err(str(e))
         if e.body not in (None, "", {}):
