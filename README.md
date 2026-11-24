@@ -21,6 +21,7 @@ Upstream's 10 POST tools called endpoints that aren't in GridPane's docs (`site/
 | — | `list_backups` | `GET backups/refresh/{id}` then `GET backups/original/{id}` |
 | — | `wait_for_backup` | polls the two above |
 | — | `restore_backup`, `restore_backup_by_tag` | `POST backups/restore/{id}` |
+| — | `purge_backups` (dry run unless told otherwise) | `PUT backups/purge/{id}`, one backup per call |
 | — | `run_wp_cli` (read-only allowlist) | `PUT site/run-wp-cli/{id}` |
 | `toggle_ssl` | **removed** | none documented. SSL is set per domain: `PUT domain/{domain.id}` (not wrapped yet) |
 | `get_sso_link` | **removed** | none documented |
@@ -109,6 +110,7 @@ gridpane clear-cache example.com --scope all
 gridpane backup example.com --tag task-42 --wait --timeout 1800
 gridpane backups example.com --tag task-42
 gridpane restore example.com --tag task-42
+gridpane purge example.com --keep 2 --dry-run
 gridpane debug example.com off
 gridpane php example.com 8.2
 gridpane nginx-cache example.com fastcgi --disable-first
@@ -118,14 +120,22 @@ gridpane wp example.com plugin list --status=active
 | Exit code | Meaning |
 |---|---|
 | 0 | OK |
-| 1 | API error or invalid input |
+| 1 | API error or invalid input, or `purge` left backups in place |
 | 2 | Bad arguments |
 | 3 | `--wait` / `wait-backup` timed out |
 | 4 | WP-CLI command blocked by the allowlist |
-| 5 | Restore cancelled at the prompt |
+| 5 | Restore or purge cancelled, or `purge` run from a script without `--yes` |
 | 6 | `gridpane ssh`: SSH backend off, SSH failed, argument rejected, or the remote command exited non-zero |
 
 `restore` asks for confirmation when run in a terminal. With stdin redirected (a pipeline) it doesn't ask. `--yes` skips the prompt.
+
+`purge` deletes backups for good, so it is stricter: it always prints what it will delete first, asks in a terminal, and **refuses to run from a script unless you pass `--yes`**. `--dry-run` prints the list and stops. Choose backups with exactly one of:
+
+- `--backup "YYYY-MM-DD HH:MM [tag]"`: that backup, in every storage it's in (add `--source` for one). It must be in the current list; GridPane answers "Backup pruned." even for a backup it doesn't have, so a typo would otherwise look like success.
+- `--tag TAG`: every backup with that tag.
+- `--keep N`: all but the newest N in each storage (local, wasabi…), counting manual and automatic together. N must be at least 1, so a storage is never emptied. Add `--backup-type manual` to trim only manual backups.
+
+After purging it waits `--settle` seconds (default 60), refreshes the list and purges anything still there, up to `--attempts` rounds (default 3). Wasabi purges run in the background and some don't take the first time. Backups GridPane lists as "alternative" (left by a site's earlier servers) aren't in the list `purge` reads, and the purge endpoint can't remove them anyway.
 
 A pipeline step in PowerShell 5.1:
 
@@ -234,7 +244,8 @@ These points are still unchecked:
 - Which PHP versions `php_version` accepts (8.5 exists; the docs list only 7.2–7.4).
 - Whether `set_nginx_caching(..., disable_first=True)` works in one go, or GridPane needs the `none` change to finish before it accepts the new mode.
 - Whether GridPane passes WP-CLI arguments through a shell (the allowlist assumes it might).
-- Every PUT/POST endpoint above except `POST backups` and `POST backups/restore`. They match the docs, but none has been called.
+- `gridpane purge` deleting for real. Its dry run has read a live list, and `PUT backups/purge` itself has been used by hand ("Backup pruned."; Wasabi purges sometimes needing a second call), but not through this command.
+- Every PUT/POST endpoint above except `POST backups`, `POST backups/restore` and `PUT backups/purge`. They match the docs, but none has been called.
 - **SSH backend:** no GP-CLI command has been run on a real server. Syntax is from GridPane's GP-CLI quick reference. Not confirmed:
   - that `gp wp` passes arguments containing spaces through intact;
   - the exit codes GP-CLI returns on failure.

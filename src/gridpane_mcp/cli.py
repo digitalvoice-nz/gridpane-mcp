@@ -2,7 +2,7 @@
 
 Prints JSON to stdout so pipeline scripts can parse it. Exit codes:
 0 ok, 1 API or input error, 2 bad arguments, 3 timed out waiting,
-4 WP-CLI command blocked by the allowlist, 5 restore cancelled,
+4 WP-CLI command blocked by the allowlist, 5 restore or purge cancelled,
 6 `gridpane ssh`: SSH off or failed, argument rejected, or the remote
 command exited non-zero.
 """
@@ -26,6 +26,7 @@ from .gridpane_client import (
     GridPaneClient,
     GridPaneError,
     WpCliNotAllowed,
+    select_for_purge,
 )
 
 
@@ -181,6 +182,42 @@ def cmd_restore(gp: GridPaneClient, a) -> int:
         "restored": {"backup": backup, "backup_source": source, "backup_type": btype},
         "response": gp.restore_backup(a.site_id, backup, source, a.source_type, btype),
     })
+    return 0
+
+
+def cmd_purge(gp: GridPaneClient, a) -> int:
+    refs = gp.find_backups(a.site_id)
+    picked = select_for_purge(
+        refs, backup=a.backup, tag=a.tag, keep=a.keep,
+        backup_source=a.source, backup_type=a.backup_type,
+    )
+    plan = [r.to_dict() for r in picked]
+    if not picked:
+        _err(f"site {a.site_ref}: nothing to purge ({len(refs)} backups listed).")
+        _out({"would_purge": []})
+        return 0
+    _err(f"site {a.site_ref}: {len(picked)} of {len(refs)} backups would be purged:")
+    for r in picked:
+        _err(f"  {r.backup}  ({r.backup_source}, {r.backup_type})")
+    if a.dry_run:
+        _out({"would_purge": plan})
+        return 0
+    if not a.yes:
+        if not sys.stdin.isatty():
+            _err("purge deletes backups for good; pass --yes to run it from a script.")
+            return 5
+        if not _confirm("Purged backups can't be recovered. Continue?"):
+            _err("cancelled.")
+            return 5
+
+    def report(round_no: int, left: int) -> None:
+        _err(f"round {round_no}: {len(picked) - left} gone, {left} still listed")
+
+    result = gp.purge_backups(a.site_id, picked, a.settle, a.attempts, on_check=report)
+    _out(result)
+    if result["remaining"]:
+        _err(f"{len(result['remaining'])} backups were still listed after {result['rounds']} rounds.")
+        return 1
     return 0
 
 
@@ -377,6 +414,24 @@ def build_parser() -> argparse.ArgumentParser:
                     help="Default: from the backup list, else manual.")
     sp.add_argument("--yes", "-y", action="store_true",
                     help="Don't ask for confirmation (never asked when stdin is not a terminal).")
+
+    sp = site_cmd("purge", cmd_purge,
+                  "Delete backups for good: one backup, every backup with a tag, "
+                  "or all but the newest N per storage.")
+    which = sp.add_mutually_exclusive_group(required=True)
+    which.add_argument("--backup", help="Exact backup, 'YYYY-MM-DD HH:MM [tag]' (every storage it's in).")
+    which.add_argument("--tag", help="Every backup with this tag.")
+    which.add_argument("--keep", type=int, metavar="N",
+                       help="Keep the newest N in each storage (local, wasabi...), purge the rest. N >= 1.")
+    sp.add_argument("--source", choices=BACKUP_SOURCES, help="Only backups in this storage.")
+    sp.add_argument("--backup-type", choices=RESTORE_BACKUP_TYPES, help="Only manual or only automatic.")
+    sp.add_argument("--dry-run", action="store_true", help="List what would be purged and stop.")
+    sp.add_argument("--yes", "-y", action="store_true",
+                    help="Don't ask. Required when stdin is not a terminal.")
+    sp.add_argument("--settle", type=int, default=60,
+                    help="Seconds to wait before re-checking the list (default 60).")
+    sp.add_argument("--attempts", type=int, default=3,
+                    help="Rounds of purge + re-check for backups that survive (default 3).")
 
     sp = site_cmd("wp", cmd_wp, "Run one WP-CLI command, e.g.: gridpane wp 123 plugin list")
     sp.add_argument("command", nargs=argparse.REMAINDER, help="WP-CLI command without the leading 'wp'.")

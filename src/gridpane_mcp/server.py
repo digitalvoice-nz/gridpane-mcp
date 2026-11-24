@@ -14,7 +14,7 @@ from typing import Any, Callable, Literal
 import anyio
 from mcp.server.fastmcp import FastMCP
 
-from .gridpane_client import GridPaneClient, GridPaneError
+from .gridpane_client import GridPaneClient, GridPaneError, select_for_purge
 
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 logger = logging.getLogger("gridpane-mcp")
@@ -244,6 +244,38 @@ async def restore_backup_by_tag(site: int | str, tag: str, backup_source: str | 
     site_id = await _site_id(site)
     ref, result = await _call(lambda: _client().restore_by_tag(site_id, tag, backup_source))
     return _dump({"restored": ref.to_dict(), "response": result})
+
+
+@mcp.tool()
+async def purge_backups(
+    site: int | str,
+    backup: str | None = None,
+    tag: str | None = None,
+    keep: int | None = None,
+    backup_source: Literal["local", "aws-s3", "backblaze", "dropbox", "wasabi"] | None = None,
+    backup_type: Literal["manual", "automatic"] | None = None,
+    dry_run: bool = True,
+) -> str:
+    """Delete backups for good. Give exactly one of: backup (an exact
+    "YYYY-MM-DD HH:MM [tag]" from list_backups), tag (every backup with it),
+    or keep (keep the newest N per storage, N >= 1, purge the rest).
+    backup_source / backup_type narrow the selection first.
+
+    dry_run defaults to True and only returns what would be purged; show
+    that to the user and get their yes before calling again with
+    dry_run=False. A real run re-checks the list after 60 s and retries
+    backups that survive (Wasabi purges are slow and sometimes don't take)."""
+    site_id = await _site_id(site)
+    refs = await _call(lambda: _client().find_backups(site_id))
+    picked = await _call(
+        lambda: select_for_purge(
+            refs, backup=backup, tag=tag, keep=keep,
+            backup_source=backup_source, backup_type=backup_type,
+        )
+    )
+    if dry_run or not picked:
+        return _dump({"dry_run": dry_run, "listed": len(refs), "would_purge": [r.to_dict() for r in picked]})
+    return _dump(await _call(lambda: _client().purge_backups(site_id, picked)))
 
 
 # ── WP-CLI ────────────────────────────────────────────────────

@@ -713,3 +713,121 @@ class GridPaneClient:
             backup_type=ref.backup_type or "manual",
         )
         return ref, result
+
+    # ── Purge ─────────────────────────────────────────────────
+
+    def purge_backup(self, site_id: int, backup: str, backup_source: str, backup_type: str) -> Any:
+        """PUT backups/purge/{site}: delete one backup.
+
+        GridPane answers "Backup pruned." even for a backup it doesn't have,
+        and remote purges finish in the background, so check the list
+        afterwards. ``purge_backups`` does that.
+        """
+        _check_choice("backup_source", backup_source, BACKUP_SOURCES)
+        _check_choice("backup_type", backup_type, RESTORE_BACKUP_TYPES)
+        if not _BACKUP_STR_RE.match(backup):
+            raise GridPaneError(f"backup should look like 'YYYY-MM-DD HH:MM [tag]'; got {backup!r}.")
+        return self._request(
+            "PUT",
+            f"backups/purge/{site_id}",
+            json={"backup_source": backup_source, "backup_type": backup_type, "backup": backup.strip()},
+        )
+
+    def purge_backups(
+        self,
+        site_id: int,
+        refs: Iterable[BackupRef],
+        settle: float = 60,
+        attempts: int = 3,
+        on_check: Callable[[int, int], None] | None = None,
+    ) -> dict:
+        """Purge these backups, then re-list and purge any that survived.
+
+        Wasabi purges run in the background and some don't take the first
+        time. After each round this waits ``settle`` seconds, refreshes the
+        list and retries what's still there, up to ``attempts`` rounds.
+        ``on_check(round, still_listed)`` is called after each re-list.
+        Returns ``{"purged": [...], "remaining": [...], "rounds": n}``.
+        """
+        refs = list(refs)
+        for r in refs:
+            if r.backup_source is None or r.backup_type is None:
+                raise GridPaneError(
+                    f"Can't purge {r.backup!r}: the backup list didn't say its storage and type."
+                )
+        pending = refs
+        rounds = 0
+        while pending and rounds < max(1, attempts):
+            rounds += 1
+            for r in pending:
+                self.purge_backup(site_id, r.backup, r.backup_source, r.backup_type)
+            if settle:
+                time.sleep(settle)
+            listed = {_purge_key(r) for r in self.find_backups(site_id)}
+            pending = [r for r in pending if _purge_key(r) in listed]
+            if on_check:
+                on_check(rounds, len(pending))
+        gone = [r for r in refs if r not in pending]
+        return {
+            "purged": [r.to_dict() for r in gone],
+            "remaining": [r.to_dict() for r in pending],
+            "rounds": rounds,
+        }
+
+
+def _purge_key(r: BackupRef) -> tuple:
+    return (r.backup.strip().lower(), r.backup_source, r.backup_type)
+
+
+def select_for_purge(
+    refs: Iterable[BackupRef],
+    *,
+    backup: str | None = None,
+    tag: str | None = None,
+    keep: int | None = None,
+    backup_source: str | None = None,
+    backup_type: str | None = None,
+) -> list[BackupRef]:
+    """Pick backups to purge from a parsed list. Give exactly one of:
+
+    - ``backup``: this exact "YYYY-MM-DD HH:MM [tag]" (every storage it's in,
+      unless ``backup_source`` narrows it). It must be in the list: GridPane
+      answers "pruned" for anything, so a typo would look like success.
+    - ``tag``: every backup with this tag.
+    - ``keep``: all but the newest ``keep`` in each storage (local, wasabi…).
+      Must be at least 1, so this can never empty a storage.
+
+    ``backup_source`` and ``backup_type`` filter the list first, so
+    ``keep=2, backup_type="manual"`` trims manual backups and leaves the
+    automatic ones alone. Returned oldest first.
+    """
+    if sum(x is not None for x in (backup, tag, keep)) != 1:
+        raise GridPaneError("Give exactly one of backup, tag or keep.")
+    if backup_source is not None:
+        _check_choice("backup_source", backup_source, BACKUP_SOURCES)
+    if backup_type is not None:
+        _check_choice("backup_type", backup_type, RESTORE_BACKUP_TYPES)
+    refs = [
+        r for r in refs
+        if (backup_source is None or r.backup_source == backup_source)
+        and (backup_type is None or r.backup_type == backup_type)
+    ]
+    if backup is not None:
+        want = " ".join(backup.split()).lower()
+        picked = [r for r in refs if " ".join(r.backup.split()).lower() == want]
+        if not picked:
+            raise GridPaneError(f"No backup {backup!r} in the site's backup list.", 404)
+    elif tag is not None:
+        _check_tag(tag)
+        picked = [r for r in refs if r.tag and r.tag.lower() == tag.lower()]
+    else:
+        if keep < 1:
+            raise GridPaneError("keep must be at least 1.")
+        by_storage: dict[str | None, list[BackupRef]] = {}
+        for r in refs:
+            by_storage.setdefault(r.backup_source, []).append(r)
+        picked = []
+        for group in by_storage.values():
+            group.sort(key=lambda r: r.sort_key)
+            picked.extend(group[:-keep])
+    return sorted(picked, key=lambda r: (r.sort_key, r.backup_source or ""))
